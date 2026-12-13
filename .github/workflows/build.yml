@@ -1,1 +1,416 @@
+name: Build Senjata Mod
 
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.8
+
+      - name: Buat project mod
+        run: |
+          mkdir mod && cd mod
+          cat > settings.gradle <<'__EOF__'
+          pluginManagement {
+              repositories {
+                  maven { name = 'Fabric'; url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          __EOF__
+          cat > gradle.properties <<'__EOF__'
+          org.gradle.jvmargs=-Xmx2G
+          minecraft_version=1.20.1
+          yarn_mappings=1.20.1+build.10
+          loader_version=0.15.11
+          mod_version=1.0.0
+          maven_group=com.example
+          archives_base_name=petirsword
+          fabric_version=0.92.2+1.20.1
+          __EOF__
+          cat > build.gradle <<'__EOF__'
+          plugins {
+              id 'fabric-loom' version '1.6-SNAPSHOT'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 17
+          }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_17
+              targetCompatibility = JavaVersion.VERSION_17
+          }
+          __EOF__
+          mkdir -p src/main/java/com/example/petirsword
+          cat > src/main/java/com/example/petirsword/PetirSword.java <<'__EOF__'
+          package com.example.petirsword;
+
+          import com.example.petirsword.item.ModItems;
+          import net.fabricmc.api.ModInitializer;
+
+          public class PetirSword implements ModInitializer {
+              public static final String MOD_ID = "petirsword";
+
+              @Override
+              public void onInitialize() {
+                  ModItems.register();
+              }
+          }
+          __EOF__
+          mkdir -p src/main/java/com/example/petirsword/item
+          cat > src/main/java/com/example/petirsword/item/GunItem.java <<'__EOF__'
+          package com.example.petirsword.item;
+
+          import net.minecraft.client.item.TooltipContext;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.LivingEntity;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.entity.projectile.ProjectileUtil;
+          import net.minecraft.item.Item;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.nbt.NbtCompound;
+          import net.minecraft.particle.ParticleTypes;
+          import net.minecraft.server.world.ServerWorld;
+          import net.minecraft.sound.SoundCategory;
+          import net.minecraft.sound.SoundEvents;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Formatting;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.TypedActionResult;
+          import net.minecraft.util.hit.BlockHitResult;
+          import net.minecraft.util.hit.EntityHitResult;
+          import net.minecraft.util.hit.HitResult;
+          import net.minecraft.util.math.Box;
+          import net.minecraft.util.math.MathHelper;
+          import net.minecraft.util.math.Vec3d;
+          import net.minecraft.world.RaycastContext;
+          import net.minecraft.world.World;
+
+          import java.util.List;
+
+          /**
+           * Senjata api serbaguna (pistol, SMG, AK-47, shotgun, sniper).
+           * - Klik kanan = tembak (TAHAN klik = tembak otomatis)
+           * - Sneak + klik kanan = reload manual (otomatis reload kalau magasin kosong)
+           */
+          public class GunItem extends Item {
+
+              public record Stats(float damage, int cooldown, int magSize, int reloadTicks,
+                                  int pellets, float spread, double range, float soundPitch) {}
+
+              private static final float HEADSHOT = 1.5f;
+
+              private final Stats s;
+              private final Item ammoItem;
+
+              public GunItem(Settings settings, Stats stats, Item ammoItem) {
+                  super(settings);
+                  this.s = stats;
+                  this.ammoItem = ammoItem;
+              }
+
+              // ---------- isi magasin (disimpan di NBT) ----------
+              public int getAmmo(ItemStack stack) {
+                  NbtCompound nbt = stack.getNbt();
+                  return nbt == null ? 0 : nbt.getInt("Ammo");
+              }
+
+              private void setAmmo(ItemStack stack, int v) {
+                  stack.getOrCreateNbt().putInt("Ammo", v);
+              }
+
+              // ---------- klik kanan ----------
+              @Override
+              public TypedActionResult<ItemStack> use(World world, PlayerEntity user, Hand hand) {
+                  ItemStack gun = user.getStackInHand(hand);
+                  if (!(world instanceof ServerWorld sw)) {
+                      return TypedActionResult.success(gun);
+                  }
+
+                  int ammo = getAmmo(gun);
+
+                  // Reload manual (sneak) atau otomatis (magasin kosong)
+                  if ((user.isSneaking() && ammo < s.magSize()) || ammo <= 0) {
+                      if (!reload(sw, user, gun)) {
+                          sw.playSound(null, user.getBlockPos(), SoundEvents.BLOCK_DISPENSER_FAIL,
+                                  SoundCategory.PLAYERS, 0.8f, 1.6f);
+                          user.getItemCooldownManager().set(this, 10);
+                          user.sendMessage(Text.literal("Tidak ada peluru!").formatted(Formatting.RED), true);
+                      }
+                      return TypedActionResult.success(gun);
+                  }
+
+                  // Tembak
+                  setAmmo(gun, ammo - 1);
+                  for (int i = 0; i < s.pellets(); i++) {
+                      tembak(sw, user);
+                  }
+                  Vec3d awal = user.getCameraPosVec(1.0f);
+                  sw.playSound(null, awal.x, awal.y, awal.z, SoundEvents.ENTITY_FIREWORK_ROCKET_BLAST,
+                          SoundCategory.PLAYERS, 1.6f, s.soundPitch());
+                  user.getItemCooldownManager().set(this, s.cooldown());
+                  user.sendMessage(Text.literal(gun.getName().getString() + "  " + (ammo - 1) + " / " + s.magSize())
+                          .formatted(Formatting.YELLOW), true);
+                  return TypedActionResult.success(gun);
+              }
+
+              private boolean reload(ServerWorld w, PlayerEntity user, ItemStack gun) {
+                  int need = s.magSize() - getAmmo(gun);
+                  if (need <= 0) return false;
+
+                  int taken = 0;
+                  if (user.getAbilities().creativeMode) {
+                      taken = need;
+                  } else {
+                      for (int i = 0; i < user.getInventory().size() && taken < need; i++) {
+                          ItemStack st = user.getInventory().getStack(i);
+                          if (st.isOf(ammoItem)) {
+                              int t = Math.min(need - taken, st.getCount());
+                              st.decrement(t);
+                              taken += t;
+                          }
+                      }
+                  }
+                  if (taken == 0) return false;
+
+                  setAmmo(gun, getAmmo(gun) + taken);
+                  w.playSound(null, user.getBlockPos(), SoundEvents.BLOCK_IRON_TRAPDOOR_OPEN,
+                          SoundCategory.PLAYERS, 1.0f, 1.3f);
+                  user.getItemCooldownManager().set(this, s.reloadTicks());
+                  user.sendMessage(Text.literal("Reload... " + getAmmo(gun) + " / " + s.magSize())
+                          .formatted(Formatting.GREEN), true);
+                  return true;
+              }
+
+              // ---------- satu peluru (hitscan) ----------
+              private void tembak(ServerWorld world, PlayerEntity user) {
+                  Vec3d awal = user.getCameraPosVec(1.0f);
+                  float sp = s.spread();
+                  float pitch = user.getPitch() + (world.getRandom().nextFloat() - 0.5f) * 2 * sp;
+                  float yaw = user.getYaw() + (world.getRandom().nextFloat() - 0.5f) * 2 * sp;
+                  Vec3d arah = vektor(pitch, yaw);
+                  Vec3d akhir = awal.add(arah.multiply(s.range()));
+
+                  // Berhenti di blok pertama yang kena
+                  BlockHitResult blok = world.raycast(new RaycastContext(awal, akhir,
+                          RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, user));
+                  Vec3d titik = blok.getType() == HitResult.Type.MISS ? akhir : blok.getPos();
+
+                  // Cek entity sepanjang jalur
+                  Box area = user.getBoundingBox().stretch(arah.multiply(s.range())).expand(1.0);
+                  EntityHitResult kena = ProjectileUtil.raycast(user, awal, titik, area,
+                          e -> !e.isSpectator() && e.canHit(), s.range() * s.range());
+
+                  if (kena != null) {
+                      Entity target = kena.getEntity();
+                      titik = kena.getPos();
+                      float dmg = s.damage();
+                      if (target instanceof LivingEntity living) {
+                          boolean headshot = titik.y >= living.getEyeY() - 0.25;
+                          if (headshot) dmg *= HEADSHOT;
+                          living.timeUntilRegen = 0; // supaya tembakan beruntun / pellet shotgun semua kena
+                          target.damage(world.getDamageSources().playerAttack(user), dmg);
+                          living.takeKnockback(0.25, -arah.x, -arah.z);
+                          world.spawnParticles(headshot ? ParticleTypes.CRIT : ParticleTypes.DAMAGE_INDICATOR,
+                                  titik.x, titik.y, titik.z, 4, 0.1, 0.1, 0.1, 0.1);
+                      } else {
+                          target.damage(world.getDamageSources().playerAttack(user), dmg);
+                      }
+                  } else if (blok.getType() != HitResult.Type.MISS) {
+                      world.spawnParticles(ParticleTypes.SMOKE, titik.x, titik.y, titik.z, 5, 0.05, 0.05, 0.05, 0.02);
+                  }
+
+                  // Jejak peluru (tidak untuk shotgun biar tidak penuh partikel)
+                  if (s.pellets() == 1) {
+                      double panjang = awal.distanceTo(titik);
+                      for (double d = 1.5; d < panjang; d += 1.2) {
+                          Vec3d p = awal.add(arah.multiply(d));
+                          world.spawnParticles(ParticleTypes.CRIT, p.x, p.y, p.z, 1, 0, 0, 0, 0);
+                      }
+                  }
+
+                  // Kilatan moncong
+                  Vec3d moncong = awal.add(arah.multiply(0.9));
+                  world.spawnParticles(ParticleTypes.FLAME, moncong.x, moncong.y - 0.1, moncong.z, 2, 0.02, 0.02, 0.02, 0.01);
+              }
+
+              private static Vec3d vektor(float pitchDeg, float yawDeg) {
+                  float p = pitchDeg * 0.017453292f;
+                  float y = -yawDeg * 0.017453292f;
+                  float h = MathHelper.cos(y), i = MathHelper.sin(y);
+                  float j = MathHelper.cos(p), k = MathHelper.sin(p);
+                  return new Vec3d(i * j, -k, h * j);
+              }
+
+              // ---------- bar magasin & tooltip ----------
+              @Override public boolean isItemBarVisible(ItemStack stack) { return true; }
+
+              @Override public int getItemBarStep(ItemStack stack) {
+                  return Math.round(13f * getAmmo(stack) / s.magSize());
+              }
+
+              @Override public int getItemBarColor(ItemStack stack) { return 0xFFC83C; }
+
+              @Override
+              public void appendTooltip(ItemStack stack, World world, List<Text> tooltip, TooltipContext context) {
+                  tooltip.add(Text.literal("Magasin: " + getAmmo(stack) + " / " + s.magSize()).formatted(Formatting.GRAY));
+                  tooltip.add(Text.literal("Damage: " + s.damage() + (s.pellets() > 1 ? " x" + s.pellets() : ""))
+                          .formatted(Formatting.DARK_GRAY));
+                  tooltip.add(Text.literal("Klik kanan: tembak (tahan = auto)").formatted(Formatting.DARK_GRAY));
+                  tooltip.add(Text.literal("Sneak + klik kanan: reload").formatted(Formatting.DARK_GRAY));
+              }
+          }
+          __EOF__
+          mkdir -p src/main/java/com/example/petirsword/item
+          cat > src/main/java/com/example/petirsword/item/ModItems.java <<'__EOF__'
+          package com.example.petirsword.item;
+
+          import com.example.petirsword.PetirSword;
+          import net.fabricmc.fabric.api.itemgroup.v1.ItemGroupEvents;
+          import net.minecraft.item.Item;
+          import net.minecraft.item.ItemGroups;
+          import net.minecraft.registry.Registries;
+          import net.minecraft.registry.Registry;
+          import net.minecraft.util.Identifier;
+          import net.minecraft.util.Rarity;
+
+          public class ModItems {
+              // ---- Pedang ----
+              public static final Item PEDANG_PETIR = daftar("pedang_petir",
+                      new PedangPetirItem(PetirMaterial.PETIR, 4, -2.4f,
+                              new Item.Settings().rarity(Rarity.EPIC).fireproof()));
+
+              // ---- Amunisi (harus didefinisikan SEBELUM senjata) ----
+              public static final Item PELURU        = daftar("peluru", new Item(new Item.Settings().maxCount(64)));        // pistol & SMG
+              public static final Item PELURU_RIFLE  = daftar("peluru_rifle", new Item(new Item.Settings().maxCount(64)));  // AK-47 & sniper
+              public static final Item SHOTGUN_SHELL = daftar("shotgun_shell", new Item(new Item.Settings().maxCount(64))); // shotgun
+
+              // ---- Senjata api ----
+              //                                          damage cd  mag reload pellet spread range  pitch
+              public static final Item PISTOL  = gun("pistol",  Rarity.COMMON,   new GunItem.Stats(6f,   6,  12, 40, 1, 0.8f, 60,  1.2f), PELURU);
+              public static final Item SMG     = gun("smg",     Rarity.COMMON,   new GunItem.Stats(4f,   3,  30, 50, 1, 2.5f, 50,  1.5f), PELURU);
+              public static final Item AK47    = gun("ak47",    Rarity.UNCOMMON, new GunItem.Stats(7f,   4,  30, 60, 1, 1.8f, 80,  0.8f), PELURU_RIFLE);
+              public static final Item SHOTGUN = gun("shotgun", Rarity.UNCOMMON, new GunItem.Stats(2.5f, 20, 6,  70, 8, 5.5f, 30,  0.5f), SHOTGUN_SHELL);
+              public static final Item SNIPER  = gun("sniper",  Rarity.RARE,     new GunItem.Stats(22f,  35, 5,  60, 1, 0.1f, 150, 0.6f), PELURU_RIFLE);
+
+              private static Item gun(String nama, Rarity rarity, GunItem.Stats stats, Item ammo) {
+                  return daftar(nama, new GunItem(new Item.Settings().maxCount(1).rarity(rarity), stats, ammo));
+              }
+
+              private static Item daftar(String nama, Item item) {
+                  return Registry.register(Registries.ITEM, new Identifier(PetirSword.MOD_ID, nama), item);
+              }
+
+              public static void register() {
+                  ItemGroupEvents.modifyEntriesEvent(ItemGroups.COMBAT).register(e -> {
+                      e.add(PEDANG_PETIR);
+                      e.add(PISTOL); e.add(SMG); e.add(AK47); e.add(SHOTGUN); e.add(SNIPER);
+                      e.add(PELURU); e.add(PELURU_RIFLE); e.add(SHOTGUN_SHELL);
+                  });
+              }
+          }
+          __EOF__
+          mkdir -p src/main/java/com/example/petirsword/item
+          cat > src/main/java/com/example/petirsword/item/PedangPetirItem.java <<'__EOF__'
+          package com.example.petirsword.item;
+
+          import net.minecraft.entity.EntityType;
+          import net.minecraft.entity.LightningEntity;
+          import net.minecraft.entity.LivingEntity;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.item.SwordItem;
+          import net.minecraft.item.ToolMaterial;
+          import net.minecraft.server.world.ServerWorld;
+          import net.minecraft.sound.SoundCategory;
+          import net.minecraft.sound.SoundEvents;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.TypedActionResult;
+          import net.minecraft.util.hit.HitResult;
+          import net.minecraft.util.math.Vec3d;
+          import net.minecraft.world.World;
+
+          public class PedangPetirItem extends SwordItem {
+              private static final int COOLDOWN_TICKS = 60;   // 3 detik
+              private static final float PELUANG_PETIR = 0.25f; // 25% saat memukul
+
+              public PedangPetirItem(ToolMaterial material, int attackDamage, float attackSpeed, Settings settings) {
+                  super(material, attackDamage, attackSpeed, settings);
+              }
+
+              // Pukul musuh: 25% peluang menyambar petir (aman untuk pemain sendiri)
+              @Override
+              public boolean postHit(ItemStack stack, LivingEntity target, LivingEntity attacker) {
+                  if (attacker.getWorld() instanceof ServerWorld world && world.getRandom().nextFloat() < PELUANG_PETIR) {
+                      sambarPetir(world, target.getPos());
+                      target.damage(world.getDamageSources().lightningBolt(), 6.0f);
+                      target.setOnFireFor(4);
+                  }
+                  return super.postHit(stack, target, attacker);
+              }
+
+              // Klik kanan: tembak petir ke titik yang dilihat (jarak 30 blok)
+              @Override
+              public TypedActionResult<ItemStack> use(World world, PlayerEntity user, Hand hand) {
+                  ItemStack stack = user.getStackInHand(hand);
+                  if (world instanceof ServerWorld serverWorld) {
+                      HitResult hit = user.raycast(30.0, 0.0f, false);
+                      if (hit.getType() != HitResult.Type.MISS) {
+                          Vec3d pos = hit.getPos();
+                          LightningEntity petir = EntityType.LIGHTNING_BOLT.create(serverWorld);
+                          if (petir != null) {
+                              petir.refreshPositionAfterTeleport(pos);
+                              serverWorld.spawnEntity(petir); // petir asli: membakar & melukai di area itu
+                          }
+                          user.getItemCooldownManager().set(this, COOLDOWN_TICKS);
+                          stack.damage(5, user, p -> p.sendToolBreakStatus(hand));
+                          return TypedActionResult.success(stack);
+                      }
+                  }
+                  return TypedActionResult.pass(stack);
+              }
+
+              private static void sambarPetir(ServerWorld world, Vec3d pos) {
+                  LightningEntity petir = EntityType.LIGHTNING_BOLT.create(world);
+                  if (petir != null) {
+                      petir.refreshPositionAfterTeleport(pos);
+    
